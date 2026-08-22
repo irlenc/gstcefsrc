@@ -29,6 +29,8 @@ if(POLICY CMP0074)
     cmake_policy(SET CMP0074 NEW)
 endif()
 
+option(USE_SYSTEM_CEF "Use a system-installed CEF (Debian libcef-dev layout: FindCEF.cmake, headers, prebuilt libcef_dll_wrapper.a) instead of downloading a CEF binary distribution" OFF)
+
 if (NOT DEFINED CEF_VERSION)
   set(CEF_VERSION "139.0.28+g55ab8a8+chromium-139.0.7258.139")
 endif()
@@ -70,12 +72,36 @@ elseif("${CMAKE_SYSTEM_NAME}" STREQUAL "Windows")
 endif()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-include(DownloadCEF)
-DownloadCEF("${CEF_PLATFORM}" "${CEF_VERSION}" "${CEF_ESCAPED_VERSION}" "${CMAKE_SOURCE_DIR}/third_party/cef")
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CEF_ROOT}/cmake")
+if (USE_SYSTEM_CEF)
+  # The system package ships FindCEF.cmake (with a Debian-layout autodetect)
+  # next to its cmake modules. Locate that directory via CEF_CMAKE_DIR, or
+  # fall back to pkg-config's libdir for the cef module.
+  if (NOT DEFINED CEF_CMAKE_DIR)
+    pkg_check_modules(PC_CEF REQUIRED cef)
+    pkg_get_variable(PC_CEF_LIBDIR cef libdir)
+    set(CEF_CMAKE_DIR "${PC_CEF_LIBDIR}/cmake/cef")
+  endif()
+  if (NOT EXISTS "${CEF_CMAKE_DIR}/FindCEF.cmake")
+    message(FATAL_ERROR "USE_SYSTEM_CEF: no FindCEF.cmake in ${CEF_CMAKE_DIR}")
+  endif()
+  set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CEF_CMAKE_DIR}")
+else()
+  include(DownloadCEF)
+  DownloadCEF("${CEF_PLATFORM}" "${CEF_VERSION}" "${CEF_ESCAPED_VERSION}" "${CMAKE_SOURCE_DIR}/third_party/cef")
+  set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CEF_ROOT}/cmake")
+endif()
 
 find_package(CEF REQUIRED)
-add_subdirectory(${CEF_LIBCEF_DLL_WRAPPER_PATH} libcef_dll_wrapper)
+if (IS_DIRECTORY "${CEF_LIBCEF_DLL_WRAPPER_PATH}")
+  add_subdirectory(${CEF_LIBCEF_DLL_WRAPPER_PATH} libcef_dll_wrapper)
+  set(GSTCEF_WRAPPER_BUILT TRUE)
+else()
+  # Prebuilt wrapper static library (Debian libcef-dev): import it rather
+  # than building the wrapper sources, which the package does not ship.
+  add_library(libcef_dll_wrapper STATIC IMPORTED)
+  set_target_properties(libcef_dll_wrapper PROPERTIES IMPORTED_LOCATION "${CEF_LIBCEF_DLL_WRAPPER_PATH}")
+  set(GSTCEF_WRAPPER_BUILT FALSE)
+endif()
 
 set(GSTCEF_SRCS
   gstcef.cc
@@ -122,7 +148,9 @@ link_directories(${GST_LIBRARY_DIRS})
 
 add_library("gstcef" SHARED ${GSTCEF_SRCS})
 SET_LIBRARY_TARGET_PROPERTIES("gstcef")
-add_dependencies("gstcef" libcef_dll_wrapper)
+if (GSTCEF_WRAPPER_BUILT)
+  add_dependencies("gstcef" libcef_dll_wrapper)
+endif()
 target_link_libraries("gstcef" libcef_dll_wrapper ${CEF_STANDARD_LIBS} ${GST_LIBRARIES})
 if (CMAKE_BUILD_TYPE STREQUAL "Release" AND MSVC)
   target_link_options("gstcef" PRIVATE "/DEBUG")
@@ -159,6 +187,26 @@ if (NOT APPLE)
     TARGETS "gstcefsubprocess"
     DESTINATION .
   )
+  if (USE_SYSTEM_CEF)
+    # Stock cef_variables derives CEF_BINARY_DIR from CEF_ROOT, which is the
+    # header directory in the system layout; the libraries live where
+    # FindCEF.cmake found libcef.so.
+    get_filename_component(CEF_BINARY_DIR "${CEF_LIB_RELEASE}" DIRECTORY)
+    # The stock CEF_BINARY_FILES list names files the system package does not
+    # ship (libEGL.so, libGLESv2.so, vulkan loader), and its chrome-sandbox is
+    # a symlink into the chromium-sandbox package rather than a file of its
+    # own; copy what the package itself ships so the output directory is
+    # still a flat runtime layout.
+    set(CEF_BINARY_FILES libcef.so)
+    set(CEF_RESOURCE_FILES
+      chrome_100_percent.pak
+      chrome_200_percent.pak
+      resources.pak
+      icudtl.dat
+      v8_context_snapshot.bin
+      locales
+      )
+  endif()
   COPY_FILES("gstcef" "${CEF_BINARY_FILES}" "${CEF_BINARY_DIR}" "${CEF_TARGET_OUT_DIR}")
   COPY_FILES("gstcef" "${CEF_RESOURCE_FILES}" "${CEF_RESOURCE_DIR}" "${CEF_TARGET_OUT_DIR}")
   install(
