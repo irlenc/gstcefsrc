@@ -218,6 +218,13 @@ if (NOT APPLE)
   endif()
   COPY_FILES("gstcef" "${CEF_BINARY_FILES}" "${CEF_BINARY_DIR}" "${CEF_TARGET_OUT_DIR}")
   COPY_FILES("gstcef" "${CEF_RESOURCE_FILES}" "${CEF_RESOURCE_DIR}" "${CEF_TARGET_OUT_DIR}")
+  if (USE_SYSTEM_CEF AND DEFINED _cef_soname)
+    # A version-stable name beside the SONAME copy, so wrappers that preload
+    # or link the runtime layout do not embed the CEF major version.
+    add_custom_command(TARGET "gstcef" POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink "${_cef_soname}" "${CEF_TARGET_OUT_DIR}/libcef.so"
+      VERBATIM)
+  endif()
   install(
     DIRECTORY "${CEF_RESOURCE_DIR}"
     DESTINATION .
