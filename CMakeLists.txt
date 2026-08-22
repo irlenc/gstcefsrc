@@ -196,8 +196,17 @@ if (NOT APPLE)
     # ship (libEGL.so, libGLESv2.so, vulkan loader), and its chrome-sandbox is
     # a symlink into the chromium-sandbox package rather than a file of its
     # own; copy what the package itself ships so the output directory is
-    # still a flat runtime layout.
-    set(CEF_BINARY_FILES libcef.so)
+    # still a flat runtime layout. The library must land under its SONAME
+    # (the name the linker recorded in libgstcef.so), which the package
+    # expresses as the target of the libcef.so dev symlink; the copy follows
+    # the remaining symlink to the real file.
+    if (IS_SYMLINK "${CEF_LIB_RELEASE}")
+      file(READ_SYMLINK "${CEF_LIB_RELEASE}" _cef_soname)
+      get_filename_component(_cef_soname "${_cef_soname}" NAME)
+      set(CEF_BINARY_FILES "${_cef_soname}")
+    else()
+      set(CEF_BINARY_FILES libcef.so)
+    endif()
     set(CEF_RESOURCE_FILES
       chrome_100_percent.pak
       chrome_200_percent.pak
