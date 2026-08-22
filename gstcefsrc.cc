@@ -978,6 +978,11 @@ init_cef (GstCefSrc *src)
 
   gchar *locales_dir_path = g_build_filename(base_path, "locales", nullptr);
   CefString(&settings.locales_dir_path).FromASCII(locales_dir_path);
+  /* Without an explicit resources_dir_path CEF looks for icudtl.dat and the
+   * .pak files next to the executable (the host process, e.g. gst-launch)
+   * rather than next to the plugin where they ship, and aborts with
+   * "Couldn't mmap icu data file". */
+  CefString(&settings.resources_dir_path).FromASCII(base_path);
 
   if (js_flags != NULL) {
     CefString(&settings.javascript_flags).FromASCII(js_flags);
