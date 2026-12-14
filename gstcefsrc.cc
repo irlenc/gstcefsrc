@@ -307,7 +307,18 @@ class RenderHandler : public CefRenderHandler
     {
       GstBuffer *new_buffer;
 
-      GST_LOG_OBJECT (src, "painting, width / height: %d %d", w, h);
+      GST_LOG_OBJECT (src, "painting, type: %d, width / height: %d %d", type, w, h);
+
+      if (type != PET_VIEW) {
+        GST_LOG_OBJECT (src, "Ignoring non-view paint (type=%d)", type);
+        return;
+      }
+
+      if (w != src->width || h != src->height) {
+        GST_LOG_OBJECT (src, "Ignoring stale-size paint %dx%d (expected %dx%d)",
+            w, h, src->width, src->height);
+        return;
+      }
 
       if (GST_STATE (src) == GST_STATE_PAUSED) {
         GST_LOG_OBJECT (src, "Discarding frame in the paused state");
