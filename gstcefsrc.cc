@@ -761,6 +761,9 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &process_type,
     command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
     command_line->AppendSwitch("enable-media-stream");
     command_line->AppendSwitch("disable-dev-shm-usage"); /* https://github.com/GoogleChrome/puppeteer/issues/1834 */
+    /* With a new profile directory, CefInitialize() waits for the first run
+     * dialog, which nobody can answer here. */
+    command_line->AppendSwitch("no-first-run");
     command_line->AppendSwitch("enable-begin-frame-scheduling"); /* https://bitbucket.org/chromiumembedded/cef/issues/1368 */
 
     bool gpu = src->gpu || (!!g_getenv ("GST_CEF_GPU_ENABLED"));
