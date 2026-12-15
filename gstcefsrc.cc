@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
 #include "gst/base/base.h"
 #include "gst/gstbufferlist.h"
 #include <cstdio>
@@ -56,6 +60,7 @@ GST_DEBUG_CATEGORY_STATIC (cef_console_debug);
 #endif
 #define DEFAULT_LISTEN_FOR_JS_SIGNALS FALSE
 #define DEFAULT_UNPREMULTIPLY TRUE
+#define DEFAULT_SKIP_UNCHANGED TRUE
 
 /* Chromium captures page audio a little behind what the page plays: 20 ms at
  * first (kInitialCaptureDelay in services/audio/loopback_signal_provider.cc),
@@ -154,6 +159,7 @@ enum
   PROP_CEF_CACHE_LOCATION,
   PROP_MAX_VIDEO_FRAMERATE,
   PROP_UNPREMULTIPLY,
+  PROP_SKIP_UNCHANGED,
   PROP_AUDIO_LATENCY,
 };
 
@@ -317,12 +323,36 @@ class RenderHandler : public CefRenderHandler
       if (w != src->width || h != src->height) {
         GST_LOG_OBJECT (src, "Ignoring stale-size paint %dx%d (expected %dx%d)",
             w, h, src->width, src->height);
+        ForgetLastFrame ();
         return;
       }
 
       if (GST_STATE (src) == GST_STATE_PAUSED) {
         GST_LOG_OBJECT (src, "Discarding frame in the paused state");
+        ForgetLastFrame ();
         return;
+      }
+
+      GST_OBJECT_LOCK (src);
+      gboolean skip_unchanged = src->skip_unchanged;
+      GST_OBJECT_UNLOCK (src);
+
+      if (skip_unchanged) {
+        g_mutex_lock (&src->queue_lock);
+        gboolean valid = src->last_frame_valid;
+        g_mutex_unlock (&src->queue_lock);
+
+        if (!UpdateLastFrame (dirtyRects, (const guint8 *) buffer, w, h, valid)) {
+          /* A flush may have dropped the last frame since. */
+          g_mutex_lock (&src->queue_lock);
+          valid = src->last_frame_valid;
+          g_mutex_unlock (&src->queue_lock);
+
+          if (valid) {
+            GST_LOG_OBJECT (src, "Skipping unchanged frame");
+            return;
+          }
+        }
       }
 
       new_buffer = gst_buffer_new_allocate (NULL, src->width * src->height * 4, NULL);
@@ -348,6 +378,7 @@ class RenderHandler : public CefRenderHandler
         gst_buffer_unref ((GstBuffer *) gst_queue_array_pop_head (src->queue));
       }
       gst_queue_array_push_tail (src->queue, new_buffer);
+      src->last_frame_valid = skip_unchanged;
       GST_LOG_OBJECT (src, "frame buffer queue len: %u", gst_queue_array_get_length(src->queue));
       g_cond_signal (&src->queue_cond);
       g_mutex_unlock (&src->queue_lock);
@@ -357,7 +388,54 @@ class RenderHandler : public CefRenderHandler
 
   private:
 
+    void ForgetLastFrame ()
+    {
+      g_mutex_lock (&src->queue_lock);
+      src->last_frame_valid = FALSE;
+      g_mutex_unlock (&src->queue_lock);
+    }
+
+    /* Brings last_frame_ up to date with a paint and returns whether that
+     * changed any pixel. Chromium also paints when it only redrew the same
+     * content. A copy is needed to tell, since the queued buffers are
+     * unpremultiplied in place. Only the dirty rectangles can differ from the
+     * previous paint. */
+    bool UpdateLastFrame (const RectList &dirtyRects, const guint8 *pixels, int w, int h, bool valid)
+    {
+      const size_t stride = (size_t) w * 4;
+      const size_t size = stride * h;
+
+      if (!valid || dirtyRects.empty () || last_frame_.size () != size) {
+        last_frame_.assign (pixels, pixels + size);
+        return true;
+      }
+
+      bool changed = false;
+      for (const CefRect &rect : dirtyRects) {
+        const int left = std::max (rect.x, 0), right = std::min (rect.x + rect.width, w);
+        const int top = std::max (rect.y, 0), bottom = std::min (rect.y + rect.height, h);
+
+        if (left >= right)
+          continue;
+
+        const size_t row_size = (size_t) (right - left) * 4;
+        for (int y = top; y < bottom; y++) {
+          const size_t offset = y * stride + (size_t) left * 4;
+
+          if (memcmp (&last_frame_[offset], pixels + offset, row_size) != 0) {
+            memcpy (&last_frame_[offset], pixels + offset, row_size);
+            changed = true;
+          }
+        }
+      }
+
+      return changed;
+    }
+
     GstCefSrc *src;
+
+    /* Only used on the CEF UI thread. */
+    std::vector<guint8> last_frame_;
 
     IMPLEMENT_REFCOUNTING(RenderHandler);
 };
@@ -833,6 +911,7 @@ gst_cef_src_unlock_stop (GstBaseSrc * bsrc)
 
   g_mutex_lock (&src->queue_lock);
   src->flushing = FALSE;
+  src->last_frame_valid = FALSE;
   g_cond_signal (&src->queue_cond);
   g_mutex_unlock (&src->queue_lock);
 
@@ -1277,6 +1356,7 @@ gst_cef_src_stop (GstBaseSrc *base_src)
   src->flushing = TRUE;
 
   gst_queue_array_clear (src->queue);
+  src->last_frame_valid = FALSE;
 
   g_cond_signal(&src->queue_cond);
   g_mutex_unlock(&src->queue_lock);
@@ -1359,6 +1439,7 @@ gst_cef_src_set_caps (GstBaseSrc * base_src, GstCaps * caps)
   s = gst_caps_get_structure (caps, 0);
   g_assert (gst_structure_get_int (s, "width", &src->width));
   g_assert (gst_structure_get_int (s, "height", &src->height));
+  src->last_frame_valid = FALSE;
   src->browser->GetHost()->SetWindowlessFrameRate(gst_util_uint64_scale (1, src->fps_n, src->fps_d));
   src->browser->GetHost()->WasResized();
   g_mutex_unlock (&src->queue_lock);
@@ -1474,6 +1555,15 @@ gst_cef_src_set_property (GObject * object, guint prop_id, const GValue * value,
       GST_OBJECT_LOCK (src);
       src->unpremultiply = g_value_get_boolean (value);
       GST_OBJECT_UNLOCK (src);
+      /* The same pixels now make another frame. */
+      g_mutex_lock (&src->queue_lock);
+      src->last_frame_valid = FALSE;
+      g_mutex_unlock (&src->queue_lock);
+      break;
+    case PROP_SKIP_UNCHANGED:
+      GST_OBJECT_LOCK (src);
+      src->skip_unchanged = g_value_get_boolean (value);
+      GST_OBJECT_UNLOCK (src);
       break;
     case PROP_AUDIO_LATENCY:
       GST_OBJECT_LOCK (src);
@@ -1528,6 +1618,11 @@ gst_cef_src_get_property (GObject * object, guint prop_id, GValue * value,
       g_value_set_boolean (value, src->unpremultiply);
       GST_OBJECT_UNLOCK (src);
       break;
+    case PROP_SKIP_UNCHANGED:
+      GST_OBJECT_LOCK (src);
+      g_value_set_boolean (value, src->skip_unchanged);
+      GST_OBJECT_UNLOCK (src);
+      break;
     case PROP_AUDIO_LATENCY:
       GST_OBJECT_LOCK (src);
       g_value_set_uint64 (value, src->min_audio_latency);
@@ -1580,6 +1675,7 @@ gst_cef_src_init (GstCefSrc * src)
   src->fps_n = DEFAULT_FPS_N;
   src->fps_d = DEFAULT_FPS_D;
   src->unpremultiply = DEFAULT_UNPREMULTIPLY;
+  src->skip_unchanged = DEFAULT_SKIP_UNCHANGED;
 
   gst_base_src_set_format (base_src, GST_FORMAT_TIME);
   gst_base_src_set_live (base_src, TRUE);
@@ -1677,6 +1773,11 @@ gst_cef_src_class_init (GstCefSrcClass * klass)
           "alpha, the usual convention for raw video. "
           "When disabled, video buffers carry premultiplied alpha",
           DEFAULT_UNPREMULTIPLY, (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING)));
+
+  g_object_class_install_property (gobject_class, PROP_SKIP_UNCHANGED,
+    g_param_spec_boolean ("skip-unchanged", "Skip unchanged",
+          "Push no buffer for a paint that has the same pixels as the last one",
+          DEFAULT_SKIP_UNCHANGED, (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING)));
 
   g_object_class_install_property (gobject_class, PROP_AUDIO_LATENCY,
     g_param_spec_uint64 ("audio-latency", "Audio latency",
