@@ -62,6 +62,7 @@ struct _GstCefSrc {
   gboolean listen_for_js_signals;
   gint chromium_debug_port;
   gboolean unpremultiply; //under object lock
+  gboolean skip_unchanged; //under object lock
   CefRefPtr<CefBrowser> browser;
   CefRefPtr<CefApp> app;
 
@@ -73,6 +74,8 @@ struct _GstCefSrc {
   GCond queue_cond;
   GstQueueArray *queue; //TODO deprecated, revert when Ubuntu LTS uses 1.26
   gboolean flushing;
+  // downstream has, or will get from the queue, the last painted frame
+  gboolean last_frame_valid; //under queue_lock
   gboolean downstream_demuxer;
   GstClockTime min_audio_latency; //under object lock
   GstClockTime audio_latency; //under object lock
